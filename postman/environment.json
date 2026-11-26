@@ -1,0 +1,26 @@
+{
+  "id": "cf6c53cd-d84a-5d28-a537-8986566e37be",
+  "name": "local (docker compose)",
+  "values": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "enabled": true
+    },
+    {
+      "key": "mocksUrl",
+      "value": "http://localhost:9000",
+      "enabled": true
+    },
+    {
+      "key": "receiverUrl",
+      "value": "http://localhost:9100",
+      "enabled": true
+    },
+    {
+      "key": "jwtSecret",
+      "value": "dev-only-not-a-secret-change-me",
+      "enabled": true
+    }
+  ]
+}

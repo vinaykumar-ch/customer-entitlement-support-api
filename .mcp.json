@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "support-copilot": {
+      "command": "./mcp/run_mcp.sh",
+      "env": { "PERSONA": "support_agent" }
+    }
+  }
+}

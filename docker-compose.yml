@@ -1,0 +1,61 @@
+# One command: `docker compose up --build` (or `make run`)
+x-common-env: &common-env
+  JWT_SECRET: ${JWT_SECRET:-dev-only-not-a-secret-change-me}
+  JWT_ISSUER: https://idp.example.internal
+  JWT_AUDIENCE: customer-platform-api
+
+services:
+  mocks:
+    build: .
+    command: uvicorn mocks.app:app --host 0.0.0.0 --port 9000
+    ports: ["9000:9000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:9000/health')"]
+      interval: 3s
+      retries: 20
+
+  receiver:
+    build: .
+    command: uvicorn receiver.app:app --host 0.0.0.0 --port 9100
+    ports: ["9100:9100"]
+    environment:
+      WEBHOOK_SECRET: whsec_dev_receiver_secret
+
+  api:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      <<: *common-env
+      CASES_URL: http://mocks:9000
+      ENTITLEMENTS_URL: http://mocks:9000
+      WAREHOUSE_URL: http://mocks:9000
+      DB_PATH: /app/data/platform.db
+      WEBHOOK_SEED_URL: http://receiver:9100/webhooks/case-escalated
+      WEBHOOK_SEED_SECRET: whsec_dev_receiver_secret
+    volumes:
+      - platform-data:/app/data
+    depends_on:
+      mocks: { condition: service_healthy }
+      receiver: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8080/health/live')"]
+      interval: 3s
+      retries: 20
+
+  # MCP server (stdio). Not started by `up`; launched on demand by Claude Code / Desktop via
+  # mcp/run_mcp.sh -> `docker compose run --rm -i -T mcp`. Identity comes from PLATFORM_USER_TOKEN.
+  mcp:
+    build: .
+    profiles: ["tools"]
+    command: python mcp/support_copilot_server.py
+    stdin_open: true
+    environment:
+      PLATFORM_API_URL: http://api:8080
+      PLATFORM_USER_TOKEN: ${PLATFORM_USER_TOKEN:-}
+      MCP_AUDIT_LOG: /app/logs/mcp-audit.jsonl
+      MCP_CONFIRM_SECRET: ${MCP_CONFIRM_SECRET:-dev-confirm-secret}
+    volumes:
+      - ./logs:/app/logs
+
+volumes:
+  platform-data:

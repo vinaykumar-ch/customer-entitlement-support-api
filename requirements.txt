@@ -1,0 +1,9 @@
+# runtime (platform API, mocks, receiver, MCP server)
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+httpx==0.28.1
+pydantic==2.10.4
+PyJWT==2.10.1
+defusedxml==0.7.1
+PyYAML==6.0.2
+mcp==1.9.4

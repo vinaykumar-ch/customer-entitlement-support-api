@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Near-real-time entitlement change feed. Fresher than the nightly CSV export:
+     values here override the CSV for tier/renewal. -->
+<accounts generatedAt="2026-11-24T06:00:00Z">
+  <!-- Acme renewed early: renewal moved out beyond 90 days -->
+  <account id="ACC-077">
+    <tier>Platinum</tier>
+    <renewal>2027-09-15</renewal>
+  </account>
+  <!-- Soylent upgraded Silver -> Gold -->
+  <account id="ACC-058">
+    <tier>Gold</tier>
+    <renewal>2027-03-01</renewal>
+  </account>
+</accounts>

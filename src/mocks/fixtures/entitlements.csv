@@ -1,0 +1,11 @@
+account_id,name,support_tier,contract_end,arr_usd
+ACC-007,Globex Industries,Platinum,2027-01-15,920000
+ACC-77,Acme Corp,Platinum,2027-01-15,480000
+ACC-012,Initech,Platinum,2027-06-30,350000
+ACC-021,Umbrella Health,Gold,2027-01-05,210000
+ACC-033,Stark Logistics,Platinum,2026-12-20,615000
+ACC-045,Wayne Fintech,Platinum,2027-02-10,780000
+ACC-058,Soylent Foods,Silver,2027-03-01,95000
+ACC-064,Tyrell Robotics,Platinum,2027-02-20,540000
+ACC-070,Cyberdyne Systems,Gold,2027-04-18,265000
+ACC-081,Oscorp Labs,Bronze,2027-08-01,42000
