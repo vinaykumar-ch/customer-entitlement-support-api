@@ -37,11 +37,11 @@ Everything runs in Docker. The MCP SDK needs Python 3.10 or newer, and the revie
 
 **Adapters absorb the upstream mess.** The sample data in the appendix is already inconsistent: `Status` and `Comments` are capitalised, and the same account appears as both `ACC-77` and `ACC-007`. The adapters in `src/app/adapters/` normalise all of that, so if an upstream changes, only one file changes. For entitlements, the nightly CSV is the baseline and the XML feed overrides tier and renewal, because it's fresher. If the XML feed fails, we fall back to the CSV alone. In the seed data, Acme renewed early, which shows the override in action.
 
-**Errors.** Every error is RFC 9457 problem+json, with a stable `code`, the `correlationId`, and an `errors[]` list for field problems. Every client gets one error format to parse, including the MCP layer, which maps each `code` to a hint for the model. I use 400 for anything wrong with the request and keep 422 for reusing an idempotency key with a different body. Those are different mistakes, and the client should be able to tell them apart.
+**Errors.** Every error uses problem+json (RFC 9457), the standard JSON shape for HTTP errors. Each one has a stable `code`, the `correlationId`, and an `errors[]` list for field problems. Every client gets one error format to parse, including the MCP layer, which maps each `code` to a hint for the model. I use 400 for anything wrong with the request and keep 422 for reusing an idempotency key with a different body. Those are different mistakes, and the client should be able to tell them apart.
 
-**Pagination** uses an opaque keyset cursor: the last sort value, the last id, and a hash of the filters. It stays stable when new cases arrive between pages, it doesn't get slower on deep pages, and you can't reuse a cursor with different filters.
+**Pagination** uses a keyset cursor. Instead of "skip 50 rows", the cursor remembers where the last page ended: the last sort value, the last id, and a hash of the filters. It's opaque to the client, so the client just passes it back. It stays stable when new cases arrive between pages, it doesn't get slower on deep pages, and you can't reuse a cursor with different filters.
 
-**Concurrency.** Escalation requires `If-Match` with the case's ETag. It returns 428 if the header is missing and 412 if it's stale. The write to the case system is conditional too. This stops two people (or a person and the agent) from overwriting each other.
+**Concurrency.** Escalation requires `If-Match` with the case's ETag, which is a version stamp you get when you read the case. It returns 428 if the header is missing and 412 if it's stale. The write to the case system is conditional too. This stops two people (or a person and the agent) from overwriting each other.
 
 **Idempotency.** Creating a comment requires an `Idempotency-Key`. Keys are scoped to the caller, stored with a fingerprint of the request, and kept for 24 hours.
 - Sending the same key and body again replays the original response, with `Idempotent-Replayed: true`.
@@ -54,10 +54,10 @@ We also forward a derived key upstream, so retrying that call is safe too. iPaaS
 
 **Authorisation** uses coarse OAuth scopes per action, plus one field-level rule: `arrUsd` needs `customers:financials:read`. When a field is withheld, the response lists it in `redactedFields` rather than silently leaving it out. That way a client, or the LLM, can tell the user why the field isn't there.
 
-**Rate limits** are token buckets per client, and AI agents get their own smaller bucket. A runaway agent loop shouldn't be able to starve normal traffic. Responses carry `RateLimit-*` headers, and 429s carry `Retry-After`.
+**Rate limits** are token buckets per client. Each client has a bucket that refills at a steady rate (120 a minute by default), and each request takes one token. AI agents get their own smaller bucket (60 a minute). A runaway agent loop shouldn't be able to starve normal traffic. Responses carry `RateLimit-*` headers, and 429s carry `Retry-After`.
 
-**Webhooks** follow the Standard Webhooks style:
-- an HMAC over `id.timestamp.body`, with a five-minute tolerance;
+**Webhooks** follow the Standard Webhooks spec, a common convention for signing and delivering webhooks:
+- an HMAC signature over `id.timestamp.body`, so a receiver can prove the message came from us and wasn't changed, with a five-minute tolerance against replays;
 - room for several signatures in one header, so secrets can be rotated;
 - at-least-once delivery, with receivers deduplicating on the webhook id.
 
@@ -89,7 +89,7 @@ I picked SQL over a document store because the audit row, the outbox event and t
 `src/app/resilience.py` is about 150 lines with no third-party libraries, written so I can explain every line.
 - Every upstream call has a timeout.
 - Only calls that are safe to repeat get retried: GETs, read-only SQL, and writes that carry an idempotency key. Retries use exponential backoff with jitter.
-- Each upstream has a circuit breaker. It opens after five consecutive failures, lets one trial call through after 15 seconds, and closes again if that call succeeds. A 4xx is the caller's fault, so it doesn't count as a failure.
+- Each upstream has a circuit breaker. If a system keeps failing, there's no point waiting on it for every request, so the breaker stops calling it for a while and fails fast instead. It opens after five consecutive failures, lets one trial call through after 15 seconds, and closes again if that call succeeds. A 4xx is the caller's fault, so it doesn't count as a failure.
 - Entitlement data has a last-known-good cache. If the upstream is down, we serve the cached copy marked as stale.
 
 When something is down, the API degrades rather than failing outright, as long as the answer is still right:
