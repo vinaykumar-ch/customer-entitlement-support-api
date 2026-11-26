@@ -1,48 +1,57 @@
-# AI usage
+# How I used AI on this assignment
 
-**Tool:** Claude Code (Claude Opus models, in the VS Code extension), used as the pair programmer for the whole assignment.
+I used Claude Code (Claude Opus, in VS Code) as a pair programmer for the whole thing. It did a lot of the typing. I decided what to build, reviewed what it produced, and ran everything to check it.
 
-## What I used it for
-| Area | What AI did | What I did |
-|---|---|---|
-| Planning | Turned the PDF into a requirements checklist, architecture and build order | Chose the stack (Python/FastAPI) and the demo client (Claude Code); approved the plan |
-| Contract | First draft of `openapi.yaml`: error catalogue, scopes, design notes | Reviewed naming, status codes and scopes |
-| Code | Adapters, resilience, services, store, MCP server and guardrails | Reviewed it; ran it for real |
-| Seed data | Fixtures that give the golden question one known answer, plus a distractor for each filter | Checked each distractor against the table in TESTEVALS.md |
-| Tests and docs | Unit, integration, contract and MCP evals; Postman generator; `.md` drafts | Edited the docs for accuracy |
+## What it did and what I did
 
-## What it got wrong, and what caught it
-| # | Mistake | Caught by | Fix |
-|---|---|---|---|
-| 1 | **MCP server crashed on startup.** It added `from __future__ import annotations`, which turns type hints into strings; FastMCP needs the real types to build tool schemas. The code had only been syntax-checked, because the first laptop had no Python ≥ 3.10. | Eval E13, on the first real run in Docker (79 tests passed, this one failed) | Removed the import and left a comment explaining why |
-| 2 | **`make fuzz` never worked as written.** The OpenAPI 3.1 flag was missing; then an unpinned Hypothesis release broke schemathesis. | Running it instead of trusting it | Added the flag; bisected versions and pinned `hypothesis` + `hypothesis-jsonschema` |
-| 3 | **Contract too loose on `If-Match`** (a bare `string`). Some generated values were rejected by uvicorn before the app ran, returning `text/plain` instead of problem+json. | Schemathesis | The schema now uses the RFC 9110 entity-tag grammar; fuzzing then passed 132/132 |
-| 4 | **Python version assumption:** `str \| None` in route signatures needs Python ≥ 3.10. | Running the tests on the host's 3.9 | Pinned the runtime to 3.12 in Docker |
-| 5 | **Postman "tampered token" request** sent two `Authorization` headers. | My review | Sent that request without the persona token |
-| 6 | **Overstated docs:** the `status="open"` failure was described as "hit in a live run" before any live run existed. | My review | Reworded; eval E2 reproduces it deterministically |
-| 7 | **Idempotency TTL sweep claimed but never scheduled:** `idem_sweep()` exists, but nothing calls it. | Pre-submission review | Documented as a gap in DECISIONS.md §6 with the fix |
-| 8 | **Bug in its own smoke script:** it read `cases` instead of `results`, so it reported FAIL on a correct server. | Reading the raw output | Fixed the script, not the server |
-| 9 | **Dual-write gap:** the upstream case update and the local outbox write are not atomic. | Self-review of the design | Documented in DECISIONS.md with the production fix |
+I made three kinds of decision myself: the stack, the scope, and the business rules.
 
-**Main lesson:** "it compiles" and "the tests are green" are claims to verify. The serious bugs (1–3) only appeared once things actually ran.
-
-## How I verified the output
-- **Contract:** every integration-test response is validated against `openapi.yaml`. A drift test fails if a route and the spec disagree in either direction. A mutation check confirmed these tests can fail: an injected bad enum and an undocumented method were both caught. Schemathesis fuzzes the running API.
-- **Behaviour:** integration tests with fault injection (breaker opening, degraded mode, stale cache, webhook retry and dead-letter).
-- **Results of the full run in Docker (Python 3.12):**
-  - `make test`: 80 passed.
-  - `make postman`: 70/70 assertions.
-  - `make fuzz`: 132/132 checks.
-  - `make mcp-smoke`: pass over the real stdio transport.
-- **Live:** Claude Code connected to the MCP server answered the sample question; see `mcp/demo/transcript.md`.
-
-## Decisions that were mine, not the AI's
-- **Stack:** Python + FastAPI in Docker, with Claude Code as the demo client.
-- **Scope:** what to build and what to leave out. A working core first; gaps are documented instead of built (DECISIONS.md §0 and §6).
-- **Business rules:** what the platform and the agent should and should not do. Examples:
-  - an "open" case means any non-closed status;
+- **Stack:** Python and FastAPI in Docker, with Claude Code as the client for the MCP demo.
+- **Scope:** what to build properly and what to leave out and write up in DECISIONS.md instead.
+- **Business rules:** what the platform and the agent should and shouldn't do. For example:
+  - an "open" case means anything not resolved or closed;
   - which cases can be escalated, and that escalation needs a justification;
-  - ARR is visible only with Finance permission and never to the agent;
-  - every agent write needs human confirmation.
+  - ARR is only visible to Finance and never to the agent;
+  - every write the agent makes needs a human to confirm it first.
 
-The AI proposed implementations of these choices; I reviewed them and kept or changed them.
+I used the AI for:
+- breaking the PDF down into a checklist and a build plan;
+- drafting the OpenAPI contract;
+- writing most of the code, tests and docs.
+
+I reviewed the contract's naming, status codes and scopes. I checked the seed data case by case, so the sample question has exactly one right answer and every distractor fails for the reason it's meant to. I also edited the docs wherever they claimed more than the code did.
+
+## What it got wrong
+
+These are the mistakes I found, roughly in order of how much they'd have mattered.
+
+1. **The MCP server couldn't start.** The AI added `from __future__ import annotations` to the server file out of habit. That turns type hints into strings, but FastMCP needs the actual types to build each tool's schema, so the server crashed while registering its first tool. Nobody noticed at first because my first laptop only had Python 3.9: the MCP code had been syntax-checked but never actually imported. Eval E13 caught it on the first real run in Docker (79 tests passed and that one failed). I removed the import and left a comment explaining why it has to stay out.
+
+2. **`make fuzz` had never worked.** The Makefile was missing the flag Schemathesis needs for OpenAPI 3.1. Once I added it, the run crashed on a dependency conflict: a newer Hypothesis release had broken it. I bisected versions until I found a combination that works, and pinned them in `requirements-dev.txt`.
+
+3. **The contract was too loose on `If-Match`.** It said "any string". The fuzzer sent values that uvicorn rejects before our code even runs, and those came back as plain text instead of our error format. I tightened the schema to the proper ETag format from RFC 9110, and the fuzzer then passed all 132 checks.
+
+4. **It assumed a Python version.** Route signatures used `str | None`, which needs Python 3.10 or newer. Running the tests on my laptop's 3.9 failed. The runtime is now pinned to 3.12 in Docker.
+
+5. **The Postman "tampered token" test sent two `Authorization` headers.** I spotted this in review and fixed the generator.
+
+6. **The docs overstated things.** An early draft described the "open vs in_progress" failure as something "we hit in a live run", before any live run had happened. I reworded it. Eval E2 reproduces it, and it was later reproduced live in the demo transcript.
+
+7. **It claimed a cleanup job that doesn't exist.** The schema comments mention a TTL sweep for idempotency keys, and the function is there, but nothing ever calls it. I found this going through the code before submitting, and listed it in DECISIONS.md as a gap with the fix.
+
+8. **Its own test script had a bug.** The MCP smoke test read a field called `cases` when the tool returns `results`, so it reported FAIL against a working server. I read the raw output, saw the server was right, and fixed the script.
+
+9. **A design gap.** The update to the case system and the local outbox write aren't atomic. This came up when I reviewed the design. It's written up in DECISIONS.md with how I'd fix it in production.
+
+The main thing I took from this: "it compiles" and "the tests are green" aren't the same as "it works". The three most serious problems only showed up when things actually ran.
+
+## How I checked its work
+
+- **Contract tests:** every response in the integration tests is validated against `openapi.yaml`, and a separate test fails if a route and the spec ever disagree. To make sure those tests weren't passing vacuously, I broke a response on purpose and added an undocumented method; both were caught.
+- **Fault injection:** the integration tests switch the mock upstreams off or slow them down. That covers the circuit breaker, degraded responses, the stale cache, and webhook retries and dead-lettering.
+- **Full run in Docker on Python 3.12:**
+  - `make test`: 80 passed, both on my machine and from a fresh clone of the GitHub repo;
+  - `make postman`: 70 of 70 assertions passed;
+  - `make fuzz`: 132 of 132 checks passed;
+  - `make mcp-smoke`: passed over the real stdio transport.
+- **Live demo:** I ran the demo with Claude Code connected to the MCP server and recorded it in `mcp/demo/transcript.md`. It includes the sample question, a comment that needed my approval, the prompt-injection case and an ARR request.

@@ -1,141 +1,180 @@
-# Decisions, trade-offs and assumptions
+# Decisions and trade-offs
 
-## 0. Scope: what I prioritised and what I left out
-The brief says to favour a working core over breadth. This is how I drew the line:
+This is the reasoning behind what I built, what I assumed, and what I left out. The brief asked for a working core over breadth, so I've tried to be explicit about where I drew that line.
 
-- **Built deeply:** the parts where getting it wrong causes real damage.
-  - Correct answers under partial failure (degraded flags; fail closed on tier/renewal filters).
-  - No duplicate or lost writes (idempotency, ETags, transactional outbox).
-  - Identity and scopes that the AI agent cannot escape.
-  - Writes that need a human-visible confirmation.
-  - Tests that hold the code to the contract.
-- **Built thinly on purpose:**
-  - Every "production" component is a local stand-in with the same shape as the real thing: SQLite instead of Postgres, a dev token minter instead of an IdP, an in-memory rate limiter instead of Redis, an outbox table instead of Kafka.
-  - Each one is a swap, not a redesign. Section 6 lists them.
-- **Not built:** anything that adds breadth without proving judgment, such as Kubernetes manifests, a UI, multi-tenancy or GraphQL. These are listed in section 6 with how I would do them.
-- **Why all five operations and not the minimum (items 1–3 + webhook):** escalate is the operation that exercises ETags, business rules, audit and the outbox event. Without it the webhook would have nothing real to announce.
+## Scope
 
-## 1. Stack
-**Python 3.12, FastAPI, httpx, SQLite, and the official MCP Python SDK.**
-- FastAPI and Pydantic give strict request validation with very little code.
-- `httpx` supports in-process ASGI transports. The whole system (API, mocks, webhook receiver) therefore runs inside one pytest process with no sockets, which makes the tests deterministic and fast (about 2 seconds).
-- The MCP SDK is the reference implementation of the protocol.
+I spent most of the effort on the places where a mistake would actually hurt someone:
 
-**Rejected alternatives**
-- **Java/Spring:** familiar to enterprises, but too much boilerplate for a 5-hour time box.
-- **Node:** an equally good fit. Python won only on how fast tests can be written.
+- the API giving a wrong answer when an upstream is half down;
+- duplicate or lost writes;
+- the AI agent getting more access than the person using it;
+- the agent writing to a case without a human seeing it first.
 
-## 2. API design (Part A)
+Those parts are built properly and tested.
 
-| Decision | Choice | Why |
+The infrastructure around them is deliberately thin. SQLite stands in for Postgres, a small script that mints JWTs stands in for the company IdP, the rate limiter is in memory instead of Redis, and the "queue" is an outbox table instead of Kafka. Each of these has the same shape as the real thing, so moving to production means swapping a component, not redesigning.
+
+Things like Kubernetes manifests, a UI, multi-tenancy and GraphQL would have added breadth without showing much judgment, so I skipped them. They're listed at the bottom with how I'd approach them.
+
+I did build all five operations rather than the minimum (items 1–3 plus the webhook). Escalate is the operation that ties ETags, business rules, the audit log and the webhook event together. Without it, the webhook has nothing real to send.
+
+## Stack
+
+Python 3.12 with FastAPI, httpx, SQLite and the official MCP Python SDK.
+
+FastAPI and Pydantic give strict request validation with very little code. httpx was a deliberate choice for testing: it can call an ASGI app in-process. The API, the mocks and the webhook receiver all run inside one pytest process with no network, so the whole suite runs in about two seconds and doesn't flake.
+
+I considered Java/Spring, which is common in enterprise integration, but it's a lot of boilerplate for a five-hour exercise. Node would have been just as good a fit. I went with Python because I can write tests faster in it.
+
+Everything runs in Docker. The MCP SDK needs Python 3.10 or newer, and the reviewer shouldn't have to care what Python their machine has.
+
+## API design (Part A)
+
+**Customers are an aggregate; cases are a pass-through.** People ask questions about a customer, and the answer lives in three systems, so `/v1/customers/{id}` joins entitlement, usage and open-case counts once, in the platform. Cases are different: the case system owns them and their lifecycle. Re-modelling them would create a second source of truth, so `/v1/cases` returns them normalised, plus a small `customer` reference. That reference is what lets you filter by tier or renewal without the client making N extra calls.
+
+**Action endpoints instead of a generic PATCH.** Comments are a sub-resource and escalation is `POST /cases/{id}/escalate`. That gives each state change its own scope, rules, audit entry and event. A `PATCH /cases/{id}` would hide what the caller is actually trying to do.
+
+**Adapters absorb the upstream mess.** The sample data in the appendix is already inconsistent: `Status` and `Comments` are capitalised, and the same account appears as both `ACC-77` and `ACC-007`. The adapters in `src/app/adapters/` normalise all of that, so if an upstream changes, only one file changes. For entitlements, the nightly CSV is the baseline and the XML feed overrides tier and renewal, because it's fresher. If the XML feed fails, we fall back to the CSV alone. In the seed data, Acme renewed early, which shows the override in action.
+
+**Errors.** Every error is RFC 9457 problem+json, with a stable `code`, the `correlationId`, and an `errors[]` list for field problems. Every client gets one error format to parse, including the MCP layer, which maps each `code` to a hint for the model. I use 400 for anything wrong with the request and keep 422 for reusing an idempotency key with a different body. Those are different mistakes, and the client should be able to tell them apart.
+
+**Pagination** uses an opaque keyset cursor: the last sort value, the last id, and a hash of the filters. It stays stable when new cases arrive between pages, it doesn't get slower on deep pages, and you can't reuse a cursor with different filters.
+
+**Concurrency.** Escalation requires `If-Match` with the case's ETag. It returns 428 if the header is missing and 412 if it's stale. The write to the case system is conditional too. This stops two people (or a person and the agent) from overwriting each other.
+
+**Idempotency.** Creating a comment requires an `Idempotency-Key`. Keys are scoped to the caller, stored with a fingerprint of the request, and kept for 24 hours.
+- Sending the same key and body again replays the original response, with `Idempotent-Replayed: true`.
+- The same key with a different body returns 422.
+- A retry that arrives while the first request is still running returns 409.
+
+We also forward a derived key upstream, so retrying that call is safe too. iPaaS tools and agents both retry a lot, and a duplicate comment on a customer's case looks bad.
+
+**Versioning.** The major version is in the URL (`/v1`), and changes within a version are additive only. Deprecation is announced with the `Deprecation`, `Sunset` and `Link` headers, with a six-month window. Webhook payloads carry their own `version`. URL versioning is the easiest for gateways and iPaaS tools to route and cache.
+
+**Authorisation** uses coarse OAuth scopes per action, plus one field-level rule: `arrUsd` needs `customers:financials:read`. When a field is withheld, the response lists it in `redactedFields` rather than silently leaving it out. That way a client, or the LLM, can tell the user why the field isn't there.
+
+**Rate limits** are token buckets per client, and AI agents get their own smaller bucket. A runaway agent loop shouldn't be able to starve normal traffic. Responses carry `RateLimit-*` headers, and 429s carry `Retry-After`.
+
+**Webhooks** follow the Standard Webhooks style:
+- an HMAC over `id.timestamp.body`, with a five-minute tolerance;
+- room for several signatures in one header, so secrets can be rotated;
+- at-least-once delivery, with receivers deduplicating on the webhook id.
+
+Events are thin and contain no ARR or personal data, because a subscriber may not have the scope to see them.
+
+### Why REST, and where GraphQL or gRPC would fit better
+The same note is in `openapi.yaml`.
+
+REST suits the main consumers. iPaaS tools import OpenAPI directly, and plain HTTP gives us idempotency keys, conditional requests, caching, and per-route scopes and rate limits. Those are the things an API gateway enforces.
+
+GraphQL would make more sense for a customer-360 UI that wants to compose a lot of entities in flexible shapes. gRPC would make sense for internal high-volume or streaming links, such as a feed of usage metrics between services.
+
+## Implementation (Part B)
+
+### What we store
+We only store what the platform itself owns. Cases, contracts and usage stay in their own systems. The full schema, with comments, is in `src/app/store/schema.sql`.
+
+| Table | Keys and indexes | Why |
 |---|---|---|
-| Aggregate vs expose | `customers` = **aggregate** of entitlement + usage + case counts. `cases` = **normalized pass-through** of the system of record, enriched with a small `customer` ref. | Consumers think in "customer", not "NetSuite row". The case system owns the case lifecycle, so we don't re-model it; enrichment avoids N+1 calls for tier/renewal filters. |
-| Writes | Sub-resource (`/comments`) and **action endpoints** (`/escalate`) rather than generic `PATCH /cases/{id}`. | Each state transition gets its own scope, business rules, audit action and event. A generic PATCH would hide the intent. |
-| Anti-corruption layer | `src/app/adapters/*` normalize upstream quirks: `Status`/`Comments` capitalisation, `ACC-77` vs `ACC-077`, CSV + XML precedence. | Upstream changes stay contained in one file. The appendix's own inconsistent shapes motivated this. |
-| CSV vs XML entitlements | CSV export = baseline; the XML change feed **overrides** tier/renewal. If XML fails, CSV alone is used. | The feed is fresher (Acme renewed early in the seed data, which shows the override). |
-| Error model | RFC 9457 problem+json everywhere, with a stable `code` enum, `correlationId`, and `errors[]` holding `location` + `message`. | One parser for every consumer, including the LLM: the MCP layer maps `code` to a hint. |
-| Validation status | 400 for syntactic and semantic validation; 422 reserved for idempotency-key reuse. | Distinguishes "fix your request" from "you reused a key". |
-| Pagination | Opaque keyset cursor (`sortKey`, `id`, filter hash). | Stable under inserts, no deep-offset cost, and it can't be replayed with different filters. |
-| Concurrency | `ETag` + mandatory `If-Match` on escalate: 428 if missing, 412 if stale. The upstream write is also conditional (`If-Version`). | Prevents lost updates when two humans, or a human and an agent, act on the same case. |
-| Idempotency | `Idempotency-Key` required on comment creation. Scoped to `(client_id, sub)`, fingerprinted, 24h TTL. Replay returns `Idempotent-Replayed: true`; reuse with a different body → 422; still in flight → 409. A derived key is forwarded upstream, so the upstream call can also be retried safely. | iPaaS and agents retry; duplicates in a customer case are visible and embarrassing. |
-| Versioning | URI major (`/v1`), additive-only within a major, `Deprecation`/`Sunset`/`Link` headers, 6-month window. Webhook payloads carry `version`. | URI versioning is the most gateway- and iPaaS-friendly choice. Header versioning is harder to route and cache. |
-| AuthZ | Coarse OAuth scopes per action, plus **field-level** authz (`arrUsd` needs `customers:financials:read`) with `redactedFields` telling the caller what was withheld. | Explicit is better than silently missing data: clients and LLMs can tell the user *why*. |
-| Rate limits | Token bucket per `(client, agent)`, with `RateLimit-*` headers and `Retry-After`. Agents get a separate, lower bucket. | A runaway agent loop can't starve human or iPaaS traffic. |
-| Webhook | Standard-Webhooks-style HMAC (`id.timestamp.body`), 5-minute tolerance, multiple signatures during rotation, **thin events** (no ARR/PII), at-least-once delivery with consumer dedupe. | Industry convention; thin events avoid leaking data to subscribers who lack the scope. |
+| `idempotency_records` | PK `(principal_key, idem_key)`, index on `expires_at` | The primary key makes "claim this key" atomic; the index is for expiry |
+| `audit_log` | indexes on `(actor_sub, ts)`, `(agent, ts)`, `(resource_type, resource_id, ts)`, `correlation_id`; triggers block UPDATE and DELETE | Answers "what did this user or agent do", "what happened to this case", and "trace this request" |
+| `webhook_subscriptions` | PK `id`, index on `active` | Finding who to notify. The secret is shown once and never listed again |
+| `outbox_events` | index on `(dispatched_at, created_at)` | Written in the same transaction as the audit row |
+| `webhook_deliveries` | unique `(event_id, subscription_id)`, index on `(status, next_attempt_at)` | Retry scheduling and dead-lettering; the unique key stops double fan-out |
 
-### Why REST, and where GraphQL or gRPC would be better
-This note also appears in `openapi.yaml` `info.description`.
-- **REST** fits the main consumers: iPaaS tools import OpenAPI directly, and HTTP gives us idempotency keys, conditional requests, caching, and per-route scopes and rate limits. Those are exactly the governance hooks an API gateway enforces.
-- **GraphQL** would be better for a customer-360 UI that composes many entities with flexible shapes.
-- **gRPC** would be better for internal, high-throughput, streaming service-to-service paths, such as a usage-metrics feed.
+I picked SQL over a document store because the audit row, the outbox event and the idempotency record have to commit together, and I need several secondary indexes. That's a relational workload. In production this would be Postgres with the same tables.
 
-## 3. Implementation (Part B)
+### Resilience
+`src/app/resilience.py` is about 150 lines with no third-party libraries, written so I can explain every line.
+- Every upstream call has a timeout.
+- Only calls that are safe to repeat get retried: GETs, read-only SQL, and writes that carry an idempotency key. Retries use exponential backoff with jitter.
+- Each upstream has a circuit breaker. It opens after five consecutive failures, lets one trial call through after 15 seconds, and closes again if that call succeeds. A 4xx is the caller's fault, so it doesn't count as a failure.
+- Entitlement data has a last-known-good cache. If the upstream is down, we serve the cached copy marked as stale.
 
-**Data model (SQLite → Postgres in production).** We persist only what the platform owns. Full DDL with comments: [`src/app/store/schema.sql`](src/app/store/schema.sql).
+When something is down, the API degrades rather than failing outright, as long as the answer is still right:
+- If usage or the case counts are unavailable, `/customers/{id}` still returns 200, with `degraded: true` and the missing section set to `null`.
+- `/cases` also degrades when entitlements are down. The exception is when the caller filtered by tier or renewal: then it returns 503, because returning the wrong set of cases is worse than returning none.
 
-| Table | Key / indexes | Rationale |
-|---|---|---|
-| `idempotency_records` | PK `(principal_key, idem_key)`; `ix(expires_at)` | Atomic claim via the PK; replay; TTL sweep. |
-| `audit_log` | `ix(actor_sub, ts)`, `ix(agent, ts)`, `ix(resource_type, resource_id, ts)`, `ix(correlation_id)`; **append-only triggers** | Answers "what did user X / agent Y do", "what happened to case Z", and "trace this request". |
-| `webhook_subscriptions` | PK `id`; `ix(active)` | Fan-out lookup. The secret is shown once and never listed. |
-| `outbox_events` | `ix(dispatched_at, created_at)` | Transactional outbox: written in the **same transaction** as the audit record. |
-| `webhook_deliveries` | `UNIQUE(event_id, subscription_id)`; `ix(status, next_attempt_at)` | Retries with exponential backoff, then a `dead` dead-letter status. The unique constraint makes fan-out idempotent. |
+In production I'd probably use `tenacity`/`pybreaker`, or push this into a service mesh.
 
-**Why SQL over NoSQL.** We need multi-row atomicity across idempotency, audit and outbox, plus several secondary indexes. That is a relational workload.
+### The event-driven stretch goal
+I picked the event-driven path for `case.escalated`. An escalation writes an outbox row in the same transaction as its audit record. A background task polls the outbox every second, creates one delivery per subscriber, and posts each one with an HMAC signature. Failed deliveries are retried with backoff and marked `dead` after six attempts. In production the dispatcher would publish to Kafka or EventBridge, and webhook delivery would become one consumer among several.
 
-**Resilience** (`src/app/resilience.py`, about 150 lines and dependency-free on purpose, so it is explainable):
-- Per-upstream timeout.
-- Retries only for idempotent calls (GETs, read-only SQL, or writes carrying a forwarded idempotency key), with exponential backoff and full jitter.
-- Circuit breaker: closed → open → half-open with a single probe. 4xx responses are **not** breaker failures.
-- Last-known-good entitlement cache, flagged `stale`.
-- Partial failure:
-  - `/customers` with usage or cases down → 200, `degraded: true`, the failed section set to `null`.
-  - `/cases` with entitlement down → 200 + `meta.degraded` *unless* a customer filter was requested. In that case it returns 503, because we refuse to return a wrong answer.
-- Production alternative: `tenacity` / `pybreaker`, or a service mesh such as Envoy outlier detection.
+There's one gap I know about. The update to the case system and our local outbox write aren't atomic. If the process dies between the two, the case is escalated but no event goes out. The proper fix is either to treat the case system's own change events (Salesforce Platform Events or CDC) as the source, or to write a pending outbox row before the upstream call and confirm or compensate afterwards. I didn't build that, but I'd rather say so than hide it.
 
-**Event-driven stretch** (the one stretch goal chosen): escalate → outbox row (same transaction as audit) → dispatcher task → signed delivery. The "queue" is the outbox table polled every second. In production the dispatcher would publish to Kafka or EventBridge, and webhook delivery would become one consumer among many.
+### Logging
+Logs are JSON lines, and every line has a `correlationId`. The same id is sent to the upstreams, put on webhook deliveries, and stored in both the API audit log and the MCP audit log. That means you can follow a single Copilot tool call all the way to the API's audit row; eval E12 checks it, and the live demo transcript shows it.
 
-**Known gap (dual write).** The upstream case update and our local outbox write are not atomic. If the process dies between them, the escalation exists but no event is sent. The production fix is either:
-- consume the case system's own change events (Salesforce Platform Events / CDC) as the source of truth; or
-- write a `pending` outbox row *before* the upstream call and confirm or compensate after it.
+### Testing
+- **Unit tests** cover the breaker, retries, cursor, signatures, auth, business rules and the rate limiter.
+- **Integration tests** run the whole stack in-process and inject faults into the mocks.
+- **Contract testing** works in two ways:
+  - every response in the integration tests is validated against `openapi.yaml`: schema, documented status code, content type and promised headers;
+  - separate tests check that the spec is valid and that no route exists without a spec entry, or the other way round.
+- **Fuzzing:** `make fuzz` runs Schemathesis against the live API.
+- **Black-box checks:** the Postman collection runs through newman.
 
-The gap is documented rather than hidden.
+I broke a response on purpose to make sure the contract tests actually fail when they should. They do.
 
-**Logging.** JSON lines with `correlationId` on every log line. The ID is propagated to upstream calls, webhook deliveries, the audit log and MCP audit records. One ID lets you follow a Copilot tool call through to the API audit row; eval E12 asserts this.
+## MCP tool design (Part C)
 
-**Testing pyramid.**
-- **Unit:** breaker, retries, cursor, signatures, auth, rules, rate limiter.
-- **Integration:** the full stack in-process with fault injection.
-- **Contract:** two layers.
-  - (a) *Every* integration-test response is validated against `openapi.yaml` (schema, documented status code, content type, promised headers).
-  - (b) Explicit tests for spec validity, route ↔ contract drift in both directions, and the problem+json shape.
-  - The contract check was mutation-tested: an injected wrong enum and an undocumented operation are both caught.
-- **Schemathesis** (`make fuzz`) for property-based fuzzing of the running service.
-- **Postman/newman** for black-box functional and regression checks.
+The tools wrap the same API but are shaped for a model, not a program. These are the main differences.
 
-## 4. MCP tool design (Part C) and how it differs from REST
+**Tasks, not resources.** `search_cases` takes `min_age_hours=48` and `renewal_within_days=90`, and the server works out the cut-off dates. Models are unreliable at date arithmetic and time zones, so I didn't want them doing it.
 
-| | REST | MCP tool | Why it differs |
-|---|---|---|---|
-| Shape | Resource-oriented (`GET /v1/cases?openedBefore=…`) | Task-oriented (`search_cases(min_age_hours=48, renewal_within_days=90)`) | LLMs are bad at date arithmetic and time zones; the server computes cut-offs. |
-| Status | Exact enum | Adds `any_open` (the default) | In natural language "open" means "not resolved/closed". See the failure case below. |
-| Output | Complete, camelCase, nested, with ETags and metadata | Flat snake_case rows with **pre-computed** `age_hours` and `days_to_renewal`; no ETags or raw payloads; capped at 6,000 characters | Token efficiency and less room for misreading. |
-| Errors | problem+json | `{error, message, hint}`, where the hint tells the model what to do next (retry? ask the user? stop?) | Problem codes are for programs; hints steer the agent. |
-| Writes | Idempotency-Key / If-Match supplied by the client | **Two-phase**: preview + `confirmation_token`, then execute. The server derives the Idempotency-Key from the token and binds the ETag inside it. | The model never handles concurrency tokens, and cannot write without a human-visible preview. |
-| Untrusted text | Returned verbatim | Sanitized: PII masked, truncated, `injection_suspected` flags, plus a standing `notice` that the text is data | Prompt-injection defence in depth. |
-| Extra tool | — | `get_case` (read), added so the agent can read comments; the injection demo needs it | — |
+**"Open" means not closed.** The status filter has an extra value, `any_open` (open, in progress or waiting on the customer), and it's the default. When people say "open cases" they almost never mean the literal `open` status. This was the main failure I designed around; see below.
 
-Other choices:
-- **Annotations:** `readOnlyHint` / `destructiveHint` are set, so hosts can auto-approve reads and always prompt for `escalate_case`.
-- **Descriptions:** written for an LLM, including a worked example mapping the golden question onto parameters.
-- **Schemas:** enums instead of free text everywhere (priority, tier, status, reason). Regex-validated IDs. Bounded integers (`limit ≤ 25`). `justification` is required for escalations made by an agent.
+**Small, flat output.** Rows are flat snake_case, with `age_hours` and `days_to_renewal` already worked out. There are no ETags or raw upstream payloads, and every response is capped at 6,000 characters. Less to read means fewer tokens and less room for the model to misread something.
 
-**Demo failure case.** Reproduced by eval E2; the live LLM run is recorded in `mcp/demo/transcript.md`. A literal `status="open"` filter silently drops CS-10240, which is `in_progress`, and so returns an incomplete answer.
-- **Fix:** an `any_open` default, an explicit description, and server instructions that say "open = any_open".
+**Errors that tell the model what to do.** Instead of problem+json, tools return `{error, message, hint}`, where the hint says whether to retry, ask the user, or stop.
 
-## 5. Assumptions
-- "Open case" = `open`, `in_progress` or `pending_customer`.
-- "Renewal in the next 90 days" = `today ≤ renewal_date ≤ today + 90`, where renewal = contract end.
-- Case age = now − `openedAt`.
-- Times are in UTC.
-- Account IDs are equal after numeric normalization (`ACC-77` = `ACC-077`).
-- Comments created through the API are `internal` by default. Agents can **only** create internal comments.
+**Writes take two steps.** The first call returns a preview and a confirmation token, and nothing is written. Only a second call with the same arguments and that token does the write. The server signs the token over the exact arguments (plus the ETag for escalations), and derives the idempotency key from it, so the model never handles concurrency headers and can't write anything the user hasn't seen.
 
-## 6. Skipped, and how I'd do it with more time
+**Untrusted text is treated as data.** Subjects and comments are truncated, emails and phone numbers are masked, and anything that looks like injected instructions is flagged. Every response also carries a note saying this text is data, not instructions.
 
-| Skipped | With more time |
-|---|---|
-| Real IdP / JWKS | RS256 tokens via OIDC discovery and JWKS with `kid` rotation. Token exchange (RFC 8693) at the IdP for agent delegation, instead of the dev minter. |
-| Pushing filters down to the case system | Translate filters to SOQL and use upstream paging. Today we fetch all cases and filter in the platform, which is fine for mocks and wrong at scale. |
-| Distributed rate limits and caches | Redis (GCRA) or gateway-native policies (MuleSoft/Apigee/Kong), and a Redis entitlement cache. |
-| Postgres + migrations | Alembic migrations, and a partitioned `audit_log` streamed to a SIEM. |
-| MCP over HTTP with OAuth | Streamable HTTP transport with the MCP authorization spec (the agent obtains a user token via OAuth), instead of a token passed through the environment. |
-| MCP elicitation for confirmations | Route write confirmations to the human through the host UI, so the model is never in the approval path. Today the human gate is the host's tool-approval prompt plus our server-side token. |
-| LLM-graded conversational evals in CI | A nightly harness running N paraphrases × personas against a pinned model, scored by exact-match on the answer set plus an LLM judge for faithfulness. |
-| Kubernetes / serverless snippet | Not done; I chose the event-driven stretch instead. |
-| Scheduled idempotency cleanup | `Store.idem_sweep()` and the `expires_at` index exist, but no job calls the sweep yet. Expired keys are removed lazily when the same key is reused, so the table only grows by unique keys. Fix: a periodic task in the app lifespan (or `pg_cron` / partition drops in Postgres). |
-| Webhook subscription lifecycle | Only create and list exist. Missing: delete or deactivate, secret rotation via the API (the signature format already supports several signatures at once), and an endpoint to replay `dead` deliveries. |
-| Observability beyond logs | Only JSON logs plus correlation IDs. Would add OpenTelemetry traces across API → upstreams → webhooks → MCP, RED metrics per route and per upstream, and alerts on breaker-open and on the dead-letter count. |
-| CI pipeline | Every check runs locally (`make test`, `fuzz`, `postman`, `mcp-smoke`), but no pipeline runs them yet. Would add GitHub Actions running all four on each PR, plus `openapi` diff checks that block breaking changes inside `/v1`. |
-| Fuzzing coverage | Schemathesis skips `/v1/webhooks/subscriptions`, which creates real outbound targets, and its OpenAPI 3.1 support is still experimental, hence the pinned Hypothesis versions. Would add a sandboxed receiver allow-list so that path can be fuzzed too. |
-| Cursor HMAC, field-level encryption, PII tokenisation | See SECURITY.md. |
+I added a fifth tool, `get_case`, so the agent can read a case's comments. The prompt-injection test needs it.
+
+A few smaller choices:
+- Reads are marked `readOnlyHint` and escalation is marked `destructiveHint`, so a host can auto-approve reads and always prompt for escalation.
+- The tool descriptions are written for the model, and include a worked example of the sample question mapped onto parameters.
+- Enums are used wherever possible (priority, tier, status, reason), ids are checked with a regex, `limit` is capped at 25, and an agent has to give a justification to escalate.
+
+**The failure case.** If the model takes "open" literally and sends `status="open"`, CS-10240 drops out of the answer, because it's `in_progress`. The answer looks complete but isn't. I fixed it at the tool level: `any_open` is the default, the parameter description spells it out, and the server instructions say so too. Eval E2 guards it, and I reproduced it live in `mcp/demo/transcript.md`. The same transcript covers two failures I really hit along the way: the server crashing at startup, and the launcher losing its execute permission.
+
+## Assumptions
+- An open case is one that is `open`, `in_progress` or `pending_customer`.
+- "Renewal in the next 90 days" means today ≤ renewal date ≤ today + 90, and the renewal date is the contract end date.
+- Case age is now minus `openedAt`. All times are UTC.
+- `ACC-77` and `ACC-077` are the same account; ids are compared after normalising the number.
+- Comments created through the API are internal by default, and the agent can only ever create internal comments.
+
+## What I skipped, and what I'd do with more time
+
+**Real identity provider.** Tokens would be RS256, verified against the IdP's JWKS with key rotation. The agent's delegated token would come from a proper RFC 8693 token exchange at the IdP instead of my dev script.
+
+**Filtering at the source.** Right now the platform fetches all cases and filters them itself. That's fine with mock data and wrong at real volume. I'd translate the filters into SOQL and use the case system's own paging.
+
+**Shared rate limits and caches.** The limiter and the entitlement cache live in process memory, so they don't work across replicas. I'd move both to Redis, or use the gateway's built-in policies (MuleSoft, Apigee, Kong).
+
+**Postgres and migrations.** I'd use Alembic for schema changes, partition the audit log, and stream it to a SIEM.
+
+**MCP over HTTP with OAuth.** Today the user's token is handed to a stdio server in an environment variable. In production I'd use the streamable HTTP transport with the MCP authorization flow, so the host gets the user's token through OAuth.
+
+**Confirmations through the host, not the model.** The confirmation step currently goes through the model, backed by Claude Code's own approval prompt. MCP elicitation would let the server ask the human directly, which takes the model out of the approval path.
+
+**LLM-graded evals in CI.** The tool-level evals are deterministic and automated, but the conversational runs are manual. I'd add a nightly job that runs paraphrases of each scenario across personas against a pinned model. It would score the answer set by exact match and use an LLM judge to check faithfulness.
+
+**Kubernetes or serverless deployment.** Not done. The brief allowed one stretch goal, and I chose the event-driven path.
+
+**Cleaning up expired idempotency keys.** `Store.idem_sweep()` and the `expires_at` index exist, but nothing calls the sweep yet. Expired rows are only removed when someone reuses the same key. I'd run the sweep on a timer from the app's lifespan, or use `pg_cron` or partition drops in Postgres.
+
+**Managing webhook subscriptions.** You can create and list subscriptions, but you can't delete or pause one, rotate its secret through the API, or replay dead deliveries. The signature header already supports several signatures for rotation; the endpoints just aren't there.
+
+**Metrics and tracing.** All there is today is logs with correlation ids. I'd add OpenTelemetry traces across the API, the upstreams, the webhooks and MCP, plus request-rate, error and latency metrics per route and per upstream. I'd also alert when a breaker opens or when the dead-letter count grows.
+
+**CI.** Every check runs locally (`make test`, `make fuzz`, `make postman`, `make mcp-smoke`), but nothing runs them on a pull request yet. I'd add a GitHub Actions workflow for all four, plus an OpenAPI diff check that blocks breaking changes inside `/v1`.
+
+**Fuzzing the subscriptions endpoint.** Schemathesis skips `/v1/webhooks/subscriptions`, because fuzzing it would register real outbound URLs. Its OpenAPI 3.1 support is also still experimental, which is why the Hypothesis versions are pinned. I'd fuzz that endpoint against a sandboxed allow-list of receivers.
+
+**Signed cursors, field encryption, PII tokenisation.** These are covered in SECURITY.md.
